@@ -52,6 +52,11 @@ INGEST_HOST = "in.pvuv.ai"
 GOOGLE_CLIENT_ID = ""
 GITHUB_CLIENT_ID = ""
 
+# Optional: comma-separated site IDs enabled for Basic daily HTML-request
+# overview statistics (leave empty to auto-detect sites with retained v2 data).
+BASIC_SITE_IDS = ""
+BASIC_TIMEZONE = ""
+
 # Static assets (single-file HTML console; sdk/dist/f.js is served separately
 # from js.pvuv.ai — see PROJECT_PLAN.md §2 "Static hosting").
 # run_worker_first: the homepage must hit the worker (instance-settings

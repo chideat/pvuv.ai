@@ -22,5 +22,10 @@ binding = "DB"
 database_name = "pvuv-db"
 database_id = "PLACEHOLDER_D1_DATABASE_ID"
 
+[vars]
+# Optional: comma-separated site IDs enabled for Basic daily statistics queries.
+BASIC_SITE_IDS = ""
+BASIC_TIMEZONE = ""
+
 [observability]
 enabled = true

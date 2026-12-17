@@ -39,34 +39,42 @@ const DEFAULT_ENGAGED_MS = 15_000;
 /** Months whose table+indexes this isolate has already ensured. */
 const ensuredMonths = new Set<string>();
 
-/** Per-site engagement dwell threshold in ms, cached per isolate (rarely changes). */
-const siteEngagedMs = new Map<string, number>();
-
-/** Load engagement thresholds for any site_ids not yet cached. */
-async function ensureThresholds(db: D1Database, siteIds: string[]): Promise<void> {
-  const missing = [...new Set(siteIds)].filter((id) => !siteEngagedMs.has(id));
-  if (missing.length === 0) return;
-  const rows = await db.prepare(
-    `SELECT site_id, engaged_seconds FROM sites WHERE site_id IN (${missing.map(() => '?').join(',')})`,
-  ).bind(...missing).all<{ site_id: string; engaged_seconds: number }>();
-  const seen = new Set<string>();
-  for (const r of rows.results) {
-    siteEngagedMs.set(r.site_id, (r.engaged_seconds > 0 ? r.engaged_seconds : 15) * 1000);
-    seen.add(r.site_id);
-  }
-  // sites with no row yet (e.g. KV-only) fall back to the default
-  for (const id of missing) if (!seen.has(id)) siteEngagedMs.set(id, DEFAULT_ENGAGED_MS);
-}
-
 export default {
   async queue(batch: MessageBatch<unknown>, env: Env): Promise<void> {
-    const rows = batch.messages.map((m) => m.body).filter(isPlausibleRow);
-    if (rows.length === 0) {
+    const incoming = batch.messages.map((m) => m.body).filter(isPlausibleRow);
+    if (incoming.length === 0) {
       batch.ackAll();
       return;
     }
 
     try {
+      // Drop events for soft-deleted sites or domains removed after enqueue.
+      const ids = [...new Set(incoming.map((row) => row.site_id))];
+      const active = await env.DB.prepare(
+        `SELECT site_id, allowed_domains, engaged_seconds FROM sites WHERE status = 'active' AND site_id IN (${ids.map(() => '?').join(',')})`,
+      ).bind(...ids).all<{ site_id: string; allowed_domains: string; engaged_seconds: number }>();
+      const sites = new Map<string, { domains: string[]; engagedMs: number }>();
+      for (const site of active.results) {
+        let domains: string[] = [];
+        try {
+          const parsed: unknown = JSON.parse(site.allowed_domains);
+          if (Array.isArray(parsed)) domains = parsed.map((d) => String(d).toLowerCase());
+        } catch { /* malformed allowed_domains → drop */ }
+        sites.set(site.site_id, {
+          domains,
+          engagedMs: (site.engaged_seconds > 0 ? site.engaged_seconds : 15) * 1000,
+        });
+      }
+      const rows = incoming.filter((row) => {
+        const site = sites.get(row.site_id);
+        const host = typeof row.hostname === 'string' ? row.hostname.toLowerCase() : '';
+        return Boolean(host && site?.domains.some((domain) => host === domain || host.endsWith('.' + domain)));
+      });
+      if (!rows.length) {
+        batch.ackAll();
+        return;
+      }
+
       // 1. ensure monthly partitions exist
       const months = [...new Set(rows.map((r) => monthSuffix(r.ts)))];
       for (const suffix of months) {
@@ -81,15 +89,12 @@ export default {
         ensuredMonths.add(suffix);
       }
 
-      // per-site engagement dwell thresholds (for is_bounce)
-      await ensureThresholds(env.DB, rows.map((r) => r.site_id));
-
       // 2. ONE atomic D1 batch: event inserts (OR IGNORE) + session/identity/
       //    profile upserts. All-or-nothing, so a retry can't partial-commit.
       const stmts: D1PreparedStatement[] = [];
       for (const row of rows) {
         stmts.push(env.DB.prepare(eventInsertSQL(monthSuffix(row.ts))).bind(...bindable(eventRowValues(row))));
-        stmts.push(sessionUpsert(env.DB, row, siteEngagedMs.get(row.site_id) ?? DEFAULT_ENGAGED_MS));
+        stmts.push(sessionUpsert(env.DB, row, sites.get(row.site_id)?.engagedMs ?? DEFAULT_ENGAGED_MS));
         const identity = identityUpsert(env.DB, row);
         if (identity) stmts.push(identity);
         stmts.push(profileUpsert(env.DB, row));

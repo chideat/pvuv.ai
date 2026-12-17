@@ -153,6 +153,8 @@ Thumbs.db
 .dev.vars
 .dev.vars.*
 config.local.*
+wrangler.local.toml
+workers/*/wrangler.local.toml
 shared/config.gen.*
 .wrangler/
 # built SDK copied into the console's assets at deploy time (DEPLOY.md step 8).

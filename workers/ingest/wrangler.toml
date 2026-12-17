@@ -34,5 +34,13 @@ binding = "DB"
 database_name = "pvuv-db"
 database_id = "PLACEHOLDER_D1_DATABASE_ID"
 
+# Optional: Basic HTML-request RPC statistics (`BasicStats` WorkerEntrypoint).
+# Keep disabled unless an edge worker calls PVUV_BASIC.recordCoarse via Service Binding.
+[vars]
+BASIC_STATS_ENABLED = "false"
+BASIC_SITE_IDS = ""
+BASIC_HOSTNAMES = ""
+BASIC_TIMEZONE = ""
+
 [observability]
 enabled = true

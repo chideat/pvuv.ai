@@ -16,6 +16,7 @@ import type { XPayload, Verdict } from '../../../shared/flags';
 import {
   MAX_REQUEST_EVENTS, type IncomingEvent, type EventRow,
 } from '../../../shared/events';
+export { BasicStats } from './basic';
 
 /**
  * Owner-imported crawler directory (§6.6), cached per isolate. Stored in KV by
@@ -54,6 +55,11 @@ export interface Env {
    *  request carries x-pv-proxy matching this, its forwarded client-context
    *  headers (real IP/ASN/geo/tz) are trusted instead of the proxy-hop's own. */
   PROXY_TOKEN?: string;
+  /** Optional: Basic HTML-request statistics RPC settings (workers/ingest/src/basic.ts). */
+  BASIC_STATS_ENABLED?: string;
+  BASIC_SITE_IDS?: string;
+  BASIC_HOSTNAMES?: string;
+  BASIC_TIMEZONE?: string;
 }
 
 interface ClientCtx { cf: IncomingRequestCfProperties | undefined; ip: string | null; }

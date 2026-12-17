@@ -19,7 +19,8 @@
  * session cookie and can only read their own sites.
  */
 
-import { parsePeriod, siteTimezone, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, traffic, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep } from './queries';
+import { parsePeriod, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, traffic, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep } from './queries';
+import { basicQueryOptions, basicStatistics } from '../../basic/statistics';
 import { verifySession } from './auth';
 import { bearerFrom, hashToken, looksLikeApiToken } from '../../../shared/tokens';
 import { hmacSign } from '../../../shared/ids';
@@ -29,6 +30,9 @@ export interface Env {
   /** Secrets via `wrangler secret put` — never in any file. */
   HMAC_KEY: string;
   API_TOKEN: string;
+  /** Optional Basic statistics configuration (comma-separated site IDs + timezone). */
+  BASIC_SITE_IDS?: string;
+  BASIC_TIMEZONE?: string;
 }
 
 export default {
@@ -99,12 +103,19 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   await authorize(request, env, siteId);
 
+  const activeSite = await env.DB
+    .prepare("SELECT timezone FROM sites WHERE site_id = ? AND status = 'active'")
+    .bind(siteId)
+    .first<{ timezone: string | null }>();
+  if (!activeSite) throw new ApiError(404, 'Site not found.');
+
   // period is resolved in the site's own timezone (rollups are keyed on it)
-  const period = parsePeriod(url.searchParams.get('period'), await siteTimezone(env.DB, siteId));
+  const period = parsePeriod(url.searchParams.get('period'), activeSite.timezone || 'UTC');
   const q = url.searchParams;
   const filters = parseFilters(q.get('filters'));
 
   if (resource === 'realtime') return json(await realtime(env.DB, siteId, Date.now()));
+  if (resource === 'basic') return json(await basicStatistics(env.DB, siteId, period, basicQueryOptions(env)));
   if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters));
   if (resource === 'timeseries') {
     return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters));
@@ -243,7 +254,7 @@ async function resolveCaller(request: Request, env: Env): Promise<{ ownerId: str
 }
 
 async function requireOwner(env: Env, siteId: string, ownerId: string): Promise<void> {
-  const site = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
+  const site = await env.DB.prepare("SELECT owner_id FROM sites WHERE site_id = ? AND status = 'active'").bind(siteId).first<{ owner_id: string }>();
   if (!site || site.owner_id !== ownerId) throw new ApiError(403, 'not your site');
 }
 

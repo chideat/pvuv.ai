@@ -13,6 +13,12 @@
   .scards { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin-top: 14px; }
   .scard { display: block; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 16px; color: inherit; transition: border-color .12s, background .12s, transform .12s; }
   .scard:hover { border-color: var(--border-3); background: #191d26; text-decoration: none; transform: translateY(-1px); }
+  .scard-link { display: block; color: inherit; text-decoration: none; }
+  .scard-link:hover { color: inherit; text-decoration: none; }
+  .scard-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .scard-actions .site-delete { color: var(--bad); border-color: var(--bad-border); }
+  form.create button:disabled { opacity: .5; cursor: not-allowed; }
+  #siteNotice { min-height: 1.4em; margin: 10px 0; font-size: 13px; }
   .scard .name { font-weight: 700; font-size: 15px; }
   .scard .dom { color: var(--muted); font-size: 12px; margin-top: 2px; word-break: break-all; }
   .scard .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 14px; }
@@ -50,6 +56,7 @@
 </head>
 <body>
 <script src="/i18n.js"></script>
+<script src="/site-management.js"></script>
 <header>
   <span class="brand" id="brand">pvuv.ai</span>
   <div class="hdr-right">
@@ -60,7 +67,7 @@
 </header>
 <main>
   <div class="head">
-    <h2 data-i18n="Your sites">Your sites</h2>
+    <h2 id="sitesTitle">Your sites</h2>
     <div class="toolbar">
       <select id="period" aria-label="Date range">
         <optgroup label="Rolling" data-i18n-label="Rolling">
@@ -80,9 +87,12 @@
         </optgroup>
       </select>
       <button class="btn primary" id="btnAdd">＋ <span data-i18n="New site">New site</span></button>
+      <button class="btn" id="btnDeleted" aria-pressed="false">Deleted sites</button>
       <button class="btn icon" id="btnSettings" title="Settings" data-i18n-title="Settings" aria-label="Settings">⚙</button>
     </div>
   </div>
+  <p id="siteNotice" role="status" aria-live="polite"></p>
+  <p class="helpbox" id="deletedHelp" hidden data-i18n="Restoring keeps historical statistics. Public sharing and revoked site-specific tokens stay disabled.">Restoring keeps historical statistics. Public sharing and revoked site-specific tokens stay disabled.</p>
   <div id="sites"><p class="loading" data-i18n="loading…">loading…</p></div>
 
   <section id="rankingSection" hidden style="margin-top:24px">
@@ -127,6 +137,31 @@
         in.&lt;your-domain&gt;. See DEPLOY.md.
       </p>
     </div>
+  </section>
+
+  <section class="panel form" id="editPanel" hidden>
+    <div class="phead"><h3 data-i18n="Edit site">Edit site</h3><button class="close" data-close="editPanel" aria-label="Close">×</button></div>
+    <p class="helpbox" data-i18n="Editing keeps the site ID, timezone and historical statistics. Domain changes may take a short time to reach collection.">Editing keeps the site ID, timezone and historical statistics. Domain changes may take a short time to reach collection.</p>
+    <form class="create" id="siteEditForm">
+      <div><label><span data-i18n="Site ID">Site ID</span><input id="siteEditId" readonly></label></div>
+      <div><label><span data-i18n="Timezone">Timezone</span><input id="siteEditTimezone" readonly></label></div>
+      <div class="full"><label><span data-i18n="Site name">Site name</span><input id="siteEditName" required maxlength="100"></label></div>
+      <div class="full"><label><span data-i18n="Domains (comma-separated)">Domains (comma-separated)</span><textarea id="siteEditDomains" required maxlength="14000" rows="2"></textarea></label></div>
+      <p class="err" id="siteEditError" role="alert"></p>
+      <button type="submit" data-i18n="Save site">Save site</button>
+    </form>
+  </section>
+
+  <section class="panel form" id="deletePanel" hidden>
+    <div class="phead"><h3 data-i18n="Delete site">Delete site</h3><button class="close" data-close="deletePanel" aria-label="Close">×</button></div>
+    <p><strong id="siteDeleteName"></strong> · <code id="siteDeleteId"></code></p>
+    <p class="helpbox" data-i18n="This stops collection and moves the site to Deleted sites. Historical statistics follow the existing retention rules and the site can be restored.">This stops collection and moves the site to Deleted sites. Historical statistics follow the existing retention rules and the site can be restored.</p>
+    <p class="helpbox" data-i18n="Public sharing will be disabled and site-specific API tokens will be revoked. Restoring does not re-enable them.">Public sharing will be disabled and site-specific API tokens will be revoked. Restoring does not re-enable them.</p>
+    <form class="create" id="siteDeleteForm">
+      <div class="full"><label><span data-i18n="Enter the site ID to confirm">Enter the site ID to confirm</span><input id="siteDeleteInput" required autocomplete="off" spellcheck="false"></label></div>
+      <p class="err" id="siteDeleteError" role="alert"></p>
+      <button type="submit" class="danger" id="siteDeleteConfirm" disabled data-i18n="Delete site">Delete site</button>
+    </form>
   </section>
 
   <section class="panel form" id="homePanel" hidden>
@@ -231,7 +266,7 @@ async function guard(r) { if (r.status === 401) { location.href = '/login.html';
 
 // collapsible panels: only one open at a time; toolbar buttons toggle them
 function togglePanel(id) {
-  for (const p of ['addPanel', 'homePanel']) {
+  for (const p of ['addPanel', 'homePanel', 'editPanel', 'deletePanel']) {
     const el = document.getElementById(p);
     if (p === id) el.hidden = !el.hidden;
     else el.hidden = true;
@@ -247,20 +282,26 @@ document.querySelectorAll('.panel .close').forEach((b) =>
 const fmt = (n) => n == null ? '–' : Number(n).toLocaleString('en-US');
 const dur = (ms) => ms == null ? '–' : ms >= 60000 ? Math.floor(ms/60000)+'m '+Math.round(ms%60000/1000)+'s' : Math.round((ms||0)/1000)+'s';
 
+let sitesLoadVersion = 0;
 async function loadSites() {
+  const version = ++sitesLoadVersion;
+  const deleted = window.PVSiteManagement.deleted;
+  window.PVSiteManagement.header();
   const period = document.getElementById('period').value;
-  const r = await guard(await fetch('/api/sites'));
+  const r = await guard(await fetch('/api/sites' + (deleted ? '?status=deleted' : '')));
   const { sites } = await r.json();
+  if (version !== sitesLoadVersion) return;
   const el = document.getElementById('sites');
   if (!sites.length) {
-    el.innerHTML = `<p class="empty">${te('No sites yet — use the “＋ New site” button to add one.')}<br>`
+    window.PVSiteManagement.render([]);
+    el.innerHTML = deleted ? `<p class="empty">${te('No deleted sites.')}</p>` : `<p class="empty">${te('No sites yet — use the “＋ New site” button to add one.')}<br>`
       + `${te('Just deployed?')} <a href="/health.html" style="color:#7ab3ff;text-decoration:none">${te('Run the self-check ↗')}</a></p>`;
     return;
   }
   // one card per site, each showing its own overview so all sites' numbers
   // are visible at a glance on this page; click a card for the full dashboard
   el.innerHTML = '<div class="scards">' + sites.map((s) => `
-    <a class="scard" href="/site.html?id=${esc(s.site_id)}" data-id="${esc(s.site_id)}">
+    <article class="scard" data-id="${esc(s.site_id)}"><a class="scard-link" href="/site.html?id=${esc(s.site_id)}">
       <div class="name">${esc(s.name)}</div>
       <div class="dom">${esc(JSON.parse(s.allowed_domains).join(', '))}</div>
       <div class="stats" id="st-${esc(s.site_id)}">
@@ -269,7 +310,9 @@ async function loadSites() {
         <div class="stat"><div class="v">…</div><div class="k">${te('Sessions')}</div></div>
       </div>
       <div class="foot"><span class="tag" title="${te('Timezone')}">🕒 ${esc(s.timezone || 'UTC')}</span><span class="tag" title="${te('Ad protection mode')}">🛡 ${te(s.adguard_mode || 'off')}</span><span class="spacer"></span><span class="tag good" id="hs-${esc(s.site_id)}"></span></div>
-    </a>`).join('') + '</div>';
+    </a></article>`).join('') + '</div>';
+  window.PVSiteManagement.render(sites);
+  if (deleted) return;
 
   // ONE request for every card. This used to be one /overview per site, and
   // /overview is a live raw scan of the whole period — a dozen sites meant a
@@ -278,6 +321,7 @@ async function loadSites() {
   // the rollups and aggregates all sites in a single pass.
   try {
     const d = await (await fetch(`/api/sites/summary?period=${period}`)).json();
+    if (version !== sitesLoadVersion) return;
     for (const o of d.sites || []) {
       const st = document.getElementById('st-' + o.site_id);
       const hs = document.getElementById('hs-' + o.site_id);
@@ -305,11 +349,12 @@ async function loadSites() {
 // own sites, so it reflects genuinely external human traffic.
 async function loadRanking() {
   const sec = document.getElementById('rankingSection');
+  if (window.PVSiteManagement.deleted) { sec.hidden = true; return; }
   const period = document.getElementById('period').value;
   let sites = [];
   try { sites = ((await (await guard(await fetch(`/api/ranking?period=${period}`))).json()).sites) || []; }
   catch { sec.hidden = true; return; }
-  if (sites.length < 2) { sec.hidden = true; return; }
+  if (window.PVSiteManagement.deleted || sites.length < 2) { sec.hidden = true; return; }
   sec.hidden = false;
   // external/internal come from rollup_source_daily, which the hourly job
   // fills; right after deploying (or on a brand-new hour) it is empty while
@@ -377,6 +422,10 @@ document.getElementById('tzSettings').addEventListener('submit', async (e) => {
 
 document.getElementById('create').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const button = e.target.querySelector('button[type=submit]');
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
   const body = {
     name: document.getElementById('name').value,
     domains: document.getElementById('domains').value.split(',').map((d) => d.trim()).filter(Boolean),
@@ -401,7 +450,10 @@ document.getElementById('create').addEventListener('submit', async (e) => {
   document.getElementById('snippetCode').textContent =
     `<script defer src="${location.origin}/f.js"\n        ${attrs.join('\n        ')}><\/script>`;
   document.getElementById('snippet').style.display = 'block';
+  window.PVSiteManagement.activate();
   loadSites();
+  } catch (error) { document.getElementById('err').textContent = t('Request failed.'); }
+  finally { button.disabled = false; }
 });
 
 document.getElementById('logout').addEventListener('click', async () => {
@@ -694,6 +746,7 @@ document.addEventListener('pvuv:lang', () => {
   loadCfSettings();
 });
 
+window.PVSiteManagement.init(async () => { await loadSites(); await loadRanking(); });
 loadSites();
 loadRanking();
 loadHomeSettings();

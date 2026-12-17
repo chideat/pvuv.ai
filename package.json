@@ -31,6 +31,14 @@
     "typecheck": "tsc --noEmit && tsc -p sdk --noEmit",
     "dev:proxy": "wrangler dev -c workers/proxy/wrangler.toml",
     "deploy:proxy": "wrangler deploy -c workers/proxy/wrangler.toml",
+    "deploy:local:console": "wrangler deploy -c workers/console/wrangler.local.toml",
+    "deploy:local:api": "wrangler deploy -c workers/api/wrangler.local.toml",
+    "deploy:local:ingest": "wrangler deploy -c workers/ingest/wrangler.local.toml",
+    "deploy:local:consumer": "wrangler deploy -c workers/consumer/wrangler.local.toml",
+    "deploy:local:cron": "wrangler deploy -c workers/cron/wrangler.local.toml",
+    "db:migrate:local:prod-config": "wrangler d1 migrations apply pvuv-db -c wrangler.local.toml --remote",
+    "test": "node scripts/run-tests.mjs",
+    "check:repo": "node scripts/check-repo.mjs",
     "setup": "node scripts/setup.mjs"
   },
   "devDependencies": {

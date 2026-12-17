@@ -9,6 +9,7 @@
  *           data-api="https://..."       (optional: self-hosted ingest, §12)
  *           data-exclude="/admin/*"      (optional: path exclusion globs)
  *           data-sensors="off"           (optional: disable §4.6 signals)
+ *           data-honeypot="on"           (optional: opt-in hidden honeypot link; default off to avoid search-crawler ?__pvhp=1 pollution)
  *           data-adguard="balanced"      (ad protection — wired in M1 step 5)
  *           data-adclient="ca-pub-…"></script>
  *
@@ -39,6 +40,7 @@ import type { XPayload } from '../../shared/flags';
   const api = (script.getAttribute('data-api') || 'https://in.pvuv.ai').replace(/\/+$/, '');
   const spa = script.getAttribute('data-spa') === 'true';
   const sensorsOff = script.getAttribute('data-sensors') === 'off';
+  const honeypotOn = script.getAttribute('data-honeypot') === 'on';
   const excludeGlobs = (script.getAttribute('data-exclude') || '')
     .split(',')
     .map((g) => g.trim())
@@ -303,8 +305,9 @@ import type { XPayload } from '../../shared/flags';
     } catch { /* fail silently (§4.6) */ }
   }
 
-  // inject the honeypot link (CSS-hidden; humans never see it, some crawlers
-  // follow it and land with ?__pvhp=1 → x8)
+  // inject the opt-in honeypot link (CSS-hidden; humans never see it, some crawlers
+  // follow it and land with ?__pvhp=1 → x8). Disabled by default because search
+  // engines that render JS ignore rel="nofollow" as a hint and can index ?__pvhp=1.
   function plantHoneypot(): void {
     try {
       if (new URLSearchParams(loc.search).has('__pvhp') || !doc.body) return;
@@ -1019,7 +1022,7 @@ import type { XPayload } from '../../shared/flags';
   if (Array.isArray(priorQ)) for (const args of priorQ) apiCall(...(args as [string, unknown, unknown]));
 
   function start(): void {
-    plantHoneypot();
+    if (honeypotOn) plantHoneypot();
     pageview();
     if (agMode !== 'off' && adClient) adguard();
   }

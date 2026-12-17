@@ -102,8 +102,21 @@
   /* first-run */
   .onboard { margin: 0 0 18px; border-color: #2a3550; background: #141a26; }
   .onboard pre { margin: 0; background: #0c1117; border: 1px solid #2b3a2e; border-radius: var(--radius); padding: 12px 14px; white-space: pre-wrap; word-break: break-all; font: 12.5px/1.5 var(--mono); color: #9ece9e; }
-  body.onboarding main > :not(#onboard):not(.secnav) { display: none; }
+  body.onboarding main > :not(#onboard):not(.secnav):not([data-sec="basic"]):not(#overviewBasic) { display: none; }
   body.onboarding .secnav { visibility: hidden; }
+  body.view-basic #cards, body.view-basic #browserScope, body.view-basic #realtime, body.view-basic #shadowBanner,
+  body.view-basic #alerts, body.view-basic #anomalies, body.view-basic #filters { display: none; }
+  body.onboarding.view-basic #onboard { display: none; }
+  body.onboarding.view-basic .secnav { visibility: visible; }
+  .overview-basic { margin: 0 0 24px; border-color: var(--link); }
+  .overview-basic[hidden] { display: none; }
+  .overview-basic .daily-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 16px; margin: 16px 0; }
+  .overview-basic .daily-value { font-size: 38px; line-height: 1.2; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .overview-basic .daily-label { font-size: 14px; margin: 5px 0; }
+  .overview-basic .table-scroll { overflow-x: auto; }
+  .overview-basic .primary-note, .browser-scope p { color: var(--muted); font-size: 12.5px; line-height: 1.6; margin: 8px 0; }
+  .browser-scope { margin: 22px 0 12px; }
+  .browser-scope h2 { margin: 0 0 6px; }
   /* mobile: suspicious-visitor cards replace the wide table */
   .mcards { display: none; }
   @media (max-width: 720px) { .mtable { display: none; } .mcards { display: block; } }
@@ -165,6 +178,7 @@
     <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px">
       <button class="btn" id="onboardCopy" data-i18n="Copy snippet">Copy snippet</button>
       <a class="btn" href="/health.html" data-i18n="Run self-check ↗">Run self-check ↗</a>
+      <a class="btn" href="#basic" data-i18n="View Basic requests →">View Basic requests →</a>
       <span class="loading" id="onboardProbe" data-i18n="listening for events…">listening for events…</span>
     </div>
     <p class="muted" style="font-size:12px;margin:14px 0 0" data-i18n="onboard-note">The snippet is the same one the site list shows after creation. <b>data-api</b> must be your ingest host; <b>data-adguard</b> only matters if you protect ads.</p>
@@ -178,6 +192,8 @@
        queries the first time it is opened. Everything used to live on one
        long page and load at once, which on a busy site meant ~15 concurrent
        live scans and a screen full of skeletons. -->
+  <section class="panel overview-basic" id="overviewBasic" aria-live="polite" aria-busy="false" hidden></section>
+  <div class="browser-scope" id="browserScope"></div>
   <div class="cards" id="cards"></div>
 
   <section class="sec" data-sec="overview" hidden>
@@ -190,6 +206,12 @@
   </div>
   <div class="panel" id="chart"></div>
 
+  </section>
+
+  <section class="sec" data-sec="basic" hidden>
+    <h2 data-i18n="Basic requests">Basic requests</h2>
+    <p class="sec-desc" data-i18n="Daily HTML requests and estimated daily UV, separate from consent-based analytics.">Daily HTML requests and estimated daily UV, separate from consent-based analytics.</p>
+    <div class="panel" id="basic" aria-live="polite" aria-busy="false"></div>
   </section>
 
   <section class="sec" data-sec="sources" hidden>
@@ -374,7 +396,7 @@ function renderFilters() {
 // browser-tab title: "{metric} - {site} - {brand}" so tabs are distinguishable.
 function setTitle() {
   const m = document.getElementById('metric');
-  const label = m && m.value ? t(METRIC_LABEL[m.value] || '') : '';
+  const label = basicOverviewEnabled() && activeSec === 'overview' ? t('Estimated daily visitors') : m && m.value ? browserMetricLabel(m.value) : '';
   document.title = `${label ? label + ' - ' : ''}${siteName} - ${brandName}`;
 }
 async function loadBrand() {
@@ -458,6 +480,170 @@ const dur = (ms) => ms == null ? '–' : ms >= 60000 ? `${Math.floor(ms/60000)}m
 async function guard(r) { if (r.status === 401) { location.href = '/login.html'; throw new Error('auth'); } return r; }
 const get = async (p, qs = '') =>
   (await guard(await fetch(`/api/sites/${site}/${p}?period=${document.getElementById('period').value}${qs}${filterQS()}`))).json();
+
+// Basic has its own daily request aggregates. Do not append visitor/source
+// filters or fold these IP estimates into consent-based analytics.
+let basicRequest = 0;
+function validatedBasic(d) {
+    if (!d || d.kind !== 'basic-html-requests' || typeof d.timezone !== 'string' || !d.timezone.trim()
+      || !d.period || !/^\d{4}-\d{2}-\d{2}$/.test(d.period.start) || !/^\d{4}-\d{2}-\d{2}$/.test(d.period.end)
+      || d.period.start > d.period.end || d.notes?.calendar_days_only !== true || !Array.isArray(d.days)) throw new Error('Invalid Basic response');
+    if (d.configured === false) { if (d.days.length) throw new Error('Invalid unconfigured Basic response'); return { legacyAPI: false, series: [] }; }
+    const methods = { v1: ['hll-ip-daily', 'IP only (legacy)'], v2: ['hll-ip-coarse-ua-daily-v2', 'IP + coarse browser / OS / device class'] };
+    // An older API can only report v1. Never relabel its top-level values as v2.
+    const legacyAPI = d.series === undefined;
+    const series = legacyAPI ? [{ ...d, version: 'v1', coverage: null }] : d.series;
+    if (!Array.isArray(series) || series.length !== (legacyAPI ? 1 : 2) || new Set(series.map(item => item?.version)).size !== series.length) throw new Error('Invalid Basic methods');
+    for (const item of series) {
+      if (!item || !['v1', 'v2'].includes(item.version) || item.method !== methods[item.version][0] || typeof item.configured !== 'boolean'
+        || item.timezone !== d.timezone || item.period?.start !== d.period.start || item.period?.end !== d.period.end
+        || item.notes?.calendar_days_only !== true || !Array.isArray(item.days)
+        || typeof item.relativeStandardError !== 'number' || !Number.isFinite(item.relativeStandardError)
+        || item.relativeStandardError < 0 || item.relativeStandardError > 1
+        || (!item.configured && item.days.length)
+        || item.days.some(row => !row || !/^\d{4}-\d{2}-\d{2}$/.test(row.day)
+          || !Number.isSafeInteger(row.pv) || row.pv < 0 || typeof row.estimated_uv !== 'number' || !Number.isFinite(row.estimated_uv) || row.estimated_uv < 0)
+        || item.days.some(row => row.day < d.period.start || row.day > d.period.end)
+        || new Set(item.days.map(row => row.day)).size !== item.days.length) throw new Error('Invalid Basic method data');
+      if (!legacyAPI) {
+        const c = item.coverage;
+        if (!c || (c.earliestStoredDay !== null && !/^\d{4}-\d{2}-\d{2}$/.test(c.earliestStoredDay))
+          || typeof c.historyPredatesObservation !== 'boolean'
+          || (c.firstObservedAt !== null && (!Number.isSafeInteger(c.firstObservedAt) || c.firstObservedAt < 0 || c.firstObservedAt > 8640000000000000))
+          || (item.version === 'v1' && c.firstObservedAt !== null)
+          || item.days.some(row => (c.earliestStoredDay === null || row.day < c.earliestStoredDay) && (row.pv > 0 || row.estimated_uv > 0))) throw new Error('Invalid Basic coverage');
+      }
+    }
+    return { legacyAPI, series };
+}
+async function loadBasic() {
+  const el = document.getElementById('basic');
+  const request = ++basicRequest;
+  const period = document.getElementById('period').value;
+  el.setAttribute('aria-busy', 'true');
+  el.innerHTML = `<p class="loading">${te('loading…')}</p>`;
+  try {
+    const response = await guard(await fetch(`/api/sites/${encodeURIComponent(site)}/basic?period=${encodeURIComponent(period)}`, { credentials: 'same-origin' }));
+    if (!response.ok) throw new Error('Basic request failed');
+    const d = await response.json();
+    if (request !== basicRequest) return;
+    const { legacyAPI, series } = validatedBasic(d);
+    const coverage = `<p class="muted" style="margin:0 0 10px">${te('Calendar days')}: ${esc(d.period.start)} – ${esc(d.period.end)} (${esc(d.timezone)})</p>`
+      + `<p class="muted" style="font-size:12px;margin:0 0 12px">${te('Basic uses whole local calendar days for every date-range option, including Last 24 hours. The current day is still accumulating.')}</p>`;
+    if (d.configured === false) {
+      if (d.days.length) throw new Error('Invalid unconfigured Basic response');
+      el.innerHTML = coverage + `<p class="muted">${te('Basic request collection is not configured for this site.')}</p>`;
+      return;
+    }
+    const methods = { v1: ['hll-ip-daily', 'IP only (legacy)'], v2: ['hll-ip-coarse-ua-daily-v2', 'IP + coarse browser / OS / device class'] };
+    const tables = series.slice().sort((a, b) => a.version.localeCompare(b.version)).map(item => {
+      const days = item.days.slice().sort((a, b) => a.day.localeCompare(b.day));
+      const first = item.coverage?.firstObservedAt;
+      const earliest = item.coverage?.earliestStoredDay;
+      return `<section data-basic-method="${esc(item.version)}" style="margin:18px 0"><h3>${te(methods[item.version][1])}</h3>`
+        + `<p class="muted" style="font-size:12px">${te('First observed request (UTC)')}: ${first == null ? te('Time unavailable') : esc(new Date(first).toISOString())}</p>`
+        + (item.coverage?.earliestStoredDay ? `<p class="muted" style="font-size:12px">${te('Earliest retained day')}: ${esc(item.coverage.earliestStoredDay)}</p>` : '')
+        + (item.version === 'v1' ? `<p class="muted" style="font-size:12px">${te('Legacy IP-only records do not contain a precise first-observation time; the earliest retained day is not a start timestamp.')}</p>` : '')
+        + (!item.configured ? `<p class="muted">${te('Basic request collection is not configured for this site.')}</p>`
+          : days.length ? `<table><caption class="muted" style="text-align:left;padding-bottom:8px">${te('Basic daily counts')} · ${te(methods[item.version][1])}</caption>`
+            + `<thead><tr><th scope="col">${te('Day')}</th><th scope="col" class="num">${te('HTML requests (PV)')}</th><th scope="col" class="num">${te('Estimated daily UV')}</th></tr></thead><tbody>`
+            + days.map(row => {
+              const observed = legacyAPI ? row.pv > 0 || row.estimated_uv > 0 : earliest != null && row.day >= earliest;
+              const note = !observed ? 'Coverage unavailable' : row.day === earliest ? 'First observed day; coverage may be partial' : '';
+              return `<tr><th scope="row" style="font-weight:400">${esc(row.day)}${note ? ` <span class="muted">(${te(note)})</span>` : ''}</th><td class="num">${observed ? fmt(row.pv) : '—'}</td><td class="num">${observed ? fmt(Math.round(row.estimated_uv)) : '—'}</td></tr>`;
+            }).join('') + '</tbody></table>'
+          : `<p class="muted">${te(!legacyAPI && earliest == null ? 'No observation history is available for this method.' : 'No Basic requests recorded for this period.')}</p>`)
+        + `<p class="muted" style="font-size:12px">${te('Relative standard error (statistical)')}: ${esc((item.relativeStandardError * 100).toFixed(2))}%. ${te('This does not include IP and HTML-request biases.')}</p></section>`;
+    }).join('');
+    el.innerHTML = coverage + tables
+      + `<p class="muted" style="font-size:12px;margin:12px 0 0">${te('PV counts HTML requests, including repeat requests, not completed page views. Known automation is excluded; unidentified bots may still be counted.')}</p>`
+      + `<p class="muted" style="font-size:12px;margin:8px 0 0">${te('IP-based estimates are not exact counts of people. Shared IPs (NAT), changing IPs and unidentified bots can affect the estimates.')}</p>`
+      + (series.some(item => item.version === 'v2') ? `<p class="muted" style="font-size:12px;margin:8px 0 0">${te('The new method combines IP with browser family, OS family and device class. Different devices can still share a combination; one person using multiple browsers or IPs can count more than once. It is not guaranteed to be more accurate overall.')}</p>` : '')
+      + `<p class="muted" style="font-size:12px;margin:8px 0 0">${te('These daily-count records do not store raw User-Agent strings, browser or OS versions, device models or individual visitor identifiers. No Canvas, font or screen probes are used.')}</p>`
+      + `<p class="muted" style="font-size:12px;margin:8px 0 0">${te('— means observation coverage is unavailable, not a measured zero. The first retained day may cover only part of the day.')}</p>`
+      + `<p class="muted" style="font-size:12px;margin:8px 0 0">${te('Each method covers its own observed requests. The same day can contain partial coverage from both methods; their daily UV must never be added together.')}</p>`
+      + `<p class="muted" style="font-size:12px;margin:8px 0 0">${te('Coverage times describe retained history for this site and method, not the selected period or a site-wide switchover time.')}</p>`
+      + `<p class="muted" style="font-size:12px;margin:8px 0 0">${te('Daily UV cannot be added across days or combined with the consent-based visitor counts in other reports.')}</p>`
+      + `<p class="muted" style="font-size:12px;margin:8px 0 0">${te('Only the date range applies here; other dashboard filters do not apply.')}</p>`;
+  } catch (error) {
+    if (request !== basicRequest) return;
+    el.innerHTML = `<p role="alert">${te('Basic data could not be loaded.')}</p><button class="btn" id="basicRetry">${te('Retry')}</button>`;
+    document.getElementById('basicRetry').addEventListener('click', () => { loadBasic().catch(() => {}); });
+    throw error;
+  } finally {
+    if (request === basicRequest) el.setAttribute('aria-busy', 'false');
+  }
+}
+
+// The Basic primary overview metric is enabled only for sites configured with
+// Basic collection (reported by /api/sites as basic_overview). Other sites
+// must not be described as collecting consented events or Basic data.
+let overviewBasicRequest = 0;
+let siteBasicOverview = false;
+function basicOverviewEnabled() { return siteBasicOverview; }
+function updateMetricScopes(section) {
+  document.getElementById('overviewBasic').hidden = section !== 'overview' || !basicOverviewEnabled();
+  if (section !== 'overview') overviewBasicRequest += 1;
+}
+function browserMetricLabel(metric) {
+  const label = METRIC_LABEL[metric];
+  return basicOverviewEnabled() ? t('Consented browser analytics') + ' · ' + t(label) : t('Browser analytics') + ' · ' + t(label);
+}
+function renderBrowserScope() {
+  const known = basicOverviewEnabled();
+  document.getElementById('browserScope').innerHTML = `<h2>${te(known ? 'Consented browser analytics' : 'Browser analytics')}</h2>`
+    + `<p>${te(known ? 'Only visits with optional analytics consent appear below. These browser-ID metrics are separate from Basic daily estimates; do not add them together.' : 'These metrics come from browser events and visitor IDs, not Basic daily estimates or exact counts of people.')}</p>`
+    + `<p><a href="/visitor.html?site=${encodeURIComponent(site)}">${te(known ? 'Consented visitors and return-visit records →' : 'Browser visitors and visit records →')}</a> · ${te('Return visits are visible only where a browser identifier persists. No returning-visitor total or rate is calculated here.')}</p>`;
+  document.getElementById('visitorsLink').textContent = t(known ? 'Consented visitors →' : 'Browser visitors →');
+}
+function renderOverviewBasic(d, series) {
+  const item = series.find(entry => entry.version === 'v2');
+  const title = `<h2 style="margin:0 0 6px">${te('Estimated daily visitors')}</h2>`;
+  const range = `<p class="primary-note">${te('Calendar days')}: ${esc(d.period.start)} – ${esc(d.period.end)} (${esc(d.timezone)})</p>`;
+  if (!d.configured || !item?.configured) {
+    return title + range + `<p>${te(!d.configured || item ? 'Basic request collection is not configured for this site.' : 'The new Basic method is unavailable. Legacy and browser UV are not used as a substitute.')}</p><a href="#basic">${te('View Basic requests →')}</a>`;
+  }
+  const days = item.days.slice().sort((a, b) => a.day.localeCompare(b.day));
+  const earliest = item.coverage.earliestStoredDay;
+  const observed = row => row && earliest != null && row.day >= earliest;
+  const last = days.find(row => row.day === d.period.end);
+  const value = (row, key) => observed(row) ? fmt(key === 'pv' ? row.pv : Math.round(row.estimated_uv)) : '—';
+  const dayNote = row => !observed(row) ? 'Coverage unavailable' : row.day === earliest ? 'First observed day; coverage may be partial' : '';
+  const multi = d.period.start !== d.period.end;
+  return title + `<p class="primary-note">${te('Basic · IP + coarse browser / OS / device class')}</p>` + range
+    + `<div class="daily-cards"><div><div class="daily-value" data-primary-daily-uv>${value(last, 'estimated_uv')}</div><div class="daily-label">${te('Estimated daily UV')} · ${esc(d.period.end)}</div><div class="muted">${te(dayNote(last))}</div></div>`
+    + `<div><div class="daily-value" data-primary-daily-pv>${value(last, 'pv')}</div><div class="daily-label">${te('HTML requests (PV)')} · ${esc(d.period.end)}</div></div></div>`
+    + (multi ? `<p class="primary-note">${te('For multi-day ranges, the headline is the last selected calendar day. Daily UV is shown separately below, never summed into period visitors.')}</p>`
+      + `<div class="table-scroll"><table><caption>${te('Daily estimates, not a period-wide unique-visitor total')}</caption><thead><tr><th scope="col">${te('Day')}</th><th scope="col" class="num">${te('Estimated daily UV')}</th><th scope="col" class="num">${te('HTML requests (PV)')}</th></tr></thead><tbody>`
+      + days.map(row => `<tr><th scope="row" style="font-weight:400">${esc(row.day)}${dayNote(row) ? ` <span class="muted">(${te(dayNote(row))})</span>` : ''}</th><td class="num">${value(row, 'estimated_uv')}</td><td class="num">${value(row, 'pv')}</td></tr>`).join('') + '</tbody></table></div>' : '')
+    + `<p class="primary-note">${te('Basic includes eligible requests without optional analytics consent. GPC, DNT, basic opt-outs and identified automation are excluded. Estimates are not exact people; shared IPs can merge visitors and changing browsers or IPs can overcount.')}</p>`
+    + `<p class="primary-note">${te('Basic uses whole local calendar days for every date-range option, including Last 24 hours. The current day is still accumulating.')} ${te('Only the date range applies here; other dashboard filters do not apply.')}</p>`
+    + `<p class="primary-note">${te('— means observation coverage is unavailable, not a measured zero. The first retained day may cover only part of the day.')} ${te('Zero-filled dates do not prove collection was running continuously.')} ${te('Basic does not identify return visits; do not add Basic and consented browser UV.')}</p>`
+    + `<a href="#basic">${te('View methods, coverage and statistical error →')}</a>`;
+}
+async function loadOverviewBasic() {
+  const el = document.getElementById('overviewBasic');
+  if (!basicOverviewEnabled()) { el.hidden = true; return; }
+  const request = ++overviewBasicRequest;
+  const period = document.getElementById('period').value;
+  el.setAttribute('aria-busy', 'true');
+  el.innerHTML = `<h2>${te('Estimated daily visitors')}</h2><p class="loading">${te('loading…')}</p>`;
+  try {
+    const response = await guard(await fetch(`/api/sites/${encodeURIComponent(site)}/basic?period=${encodeURIComponent(period)}`, { credentials: 'same-origin' }));
+    if (!response.ok) throw new Error('Basic overview request failed');
+    const d = await response.json();
+    if (request !== overviewBasicRequest || period !== document.getElementById('period').value || activeSec !== 'overview') return;
+    const { series } = validatedBasic(d);
+    el.innerHTML = renderOverviewBasic(d, series);
+  } catch (error) {
+    if (request !== overviewBasicRequest || period !== document.getElementById('period').value || activeSec !== 'overview') return;
+    el.innerHTML = `<h2>${te('Estimated daily visitors')}</h2><p role="alert">${te('Basic data could not be loaded.')}</p><p class="primary-note">${te('Legacy and consented browser UV are not used as a substitute.')}</p><button class="btn" id="overviewBasicRetry">${te('Retry')}</button>`;
+    document.getElementById('overviewBasicRetry').addEventListener('click', () => { loadOverviewBasic().catch(() => {}); });
+    throw error;
+  } finally {
+    if (request === overviewBasicRequest) el.setAttribute('aria-busy', 'false');
+  }
+}
 
 // mirrors shared/flags.ts bit definitions (evidence labels, §11.2)
 const FLAG_LABELS = {
@@ -856,6 +1042,7 @@ function populateControls() {
 // KPI cards. The two bounce definitions are shown as separate cards (more
 // direct than a toggle): "engaged" = GA4 style, "1-page" = UA/Plausible/Similarweb.
 function renderCards(o, al) {
+  renderBrowserScope();
   const cleanShare = (o.pv ? ((o.clean_count + o.suspect_count) / o.pv) * 100 : 0).toFixed(1);
   const perVisitor = o.uv ? (o.pv / o.uv).toFixed(2) : '–';
   const pct = (v) => v == null ? '–' : (v * 100).toFixed(1) + '%';
@@ -872,9 +1059,9 @@ function renderCards(o, al) {
   // conversion cards always render so the grid never goes ragged — a site
   // without custom events simply shows a dash.
   document.getElementById('cards').innerHTML =
-    card('Visitors', fmt(o.uv), 'unique people', 'Distinct visitors (by visitor id) in this range, bots and crawlers excluded') +
-    card('Sessions', fmt(o.sessions), 'visits', 'Visits — a new session starts after 30 minutes idle or at midnight') +
-    card('Pageviews', fmt(o.pv), 'all traffic', 'Every recorded pageview, including traffic later judged invalid') +
+    card(basicOverviewEnabled() ? 'Consented browser UV' : 'Browser UV', fmt(o.uv), 'distinct browser IDs', 'Distinct visitor IDs with a pageview in this range. This is not an exact count of people; recorded bot traffic can be included.') +
+    card('Sessions', fmt(o.sessions), 'browser analytics', basicOverviewEnabled() ? 'Consented browser pageviews share a session while the pageview gap stays below 30 minutes. This is separate from Basic requests.' : 'Sessions from the configured browser-event collector; session rules depend on that collector.') +
+    card('Browser pageviews', fmt(o.pv), 'recorded events', 'Every recorded pageview, including traffic later judged invalid') +
     card('Pages / visitor', perVisitor, 'depth', 'Pageviews divided by visitors') +
     card('Engaged time', dur(o.avg_duration_ms), 'visible dwell', 'Average time the page was actually visible per visit, exit page included (measured, not inferred)') +
     card('Visit duration', dur(o.visit_duration_ms), 'first → last event', 'Classic session length: first to last event in the visit (Universal Analytics / Plausible definition — exit page counts as 0)') +
@@ -887,13 +1074,30 @@ function renderCards(o, al) {
 }
 const money = (v) => '$' + Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+let chartRequest = 0;
 async function loadChart() {
+  const request = ++chartRequest;
+  const generation = dataGen;
+  const period = document.getElementById('period').value;
   const metric = document.getElementById('metric').value;
   const interval = document.getElementById('interval').value;
-  document.getElementById('chartTitle').textContent = t(METRIC_LABEL[metric]);
-  setTitle(); // reflect the selected metric in the tab title
-  const ts = await get('timeseries', `&metric=${metric}&interval=${interval}`);
-  lineChart(ts.points, metric);
+  const el = document.getElementById('chart');
+  document.getElementById('chartTitle').textContent = browserMetricLabel(metric);
+  el.innerHTML = `<p class="loading">${te('loading…')}</p>`;
+  setTitle();
+  const current = () => request === chartRequest && generation === dataGen
+    && period === document.getElementById('period').value && activeSec === 'overview';
+  try {
+    const ts = await get('timeseries', `&metric=${metric}&interval=${interval}`);
+    if (!current()) return;
+    if (!ts || !Array.isArray(ts.points)) throw new Error('Invalid browser trend');
+    lineChart(ts.points, metric);
+  } catch (error) {
+    if (!current()) return;
+    el.innerHTML = `<p role="alert">${te('Browser trend could not be loaded.')}</p><button class="btn" id="chartRetry">${te('Retry')}</button>`;
+    document.getElementById('chartRetry').addEventListener('click', () => { loadChart().catch(() => {}); });
+    throw error;
+  }
 }
 
 function donut(t) {
@@ -1320,7 +1524,8 @@ document.getElementById('dlBtn').addEventListener('click', downloadData);
 // page costs the header (cards + alerts) plus ONE section, and a section runs
 // its queries the first time it is opened.
 const SECTION_LOADERS = {
-  overview:   () => loadChart(),
+  overview:   () => Promise.all([loadOverviewBasic(), loadChart()]),
+  basic:      () => loadBasic(),
   sources:    () => Promise.all([loadPanel('sources'), loadPanel('pages')]),
   audience:   () => Promise.all([loadPanel('countries'), loadPanel('devices')]),
   vitals:     async () => { await loadVitals(); document.getElementById('vitalsEmpty').hidden = !document.getElementById('vitalsSec').hidden; },
@@ -1337,7 +1542,7 @@ const SECTION_LOADERS = {
   },
   ai:         () => loadAiReport(),
 };
-const SECTION_ORDER = ['overview', 'sources', 'audience', 'campaigns', 'funnel', 'goals', 'vitals', 'quality', 'adguard', 'suspicious', 'ai'];
+const SECTION_ORDER = ['overview', 'basic', 'sources', 'audience', 'campaigns', 'funnel', 'goals', 'vitals', 'quality', 'adguard', 'suspicious', 'ai'];
 
 let activeSec = 'overview';
 // bumped whenever the period or the filters change, so every section reloads
@@ -1358,26 +1563,54 @@ async function loadQuality() {
 
 async function showSection(sec, { push = true } = {}) {
   if (!SECTION_LOADERS[sec]) sec = 'overview';
+  const leavingBasic = activeSec === 'basic' && sec !== 'basic';
+  if (activeSec === 'overview' && sec !== 'overview') secLoadedAt.delete('overview');
   activeSec = sec;
+  updateMetricScopes(sec);
+  if (leavingBasic) document.getElementById('cards').innerHTML = `<p class="loading">${te('loading…')}</p>`;
+  document.body.classList.toggle('view-basic', sec === 'basic');
   document.querySelectorAll('section.sec').forEach((el) => { el.hidden = el.dataset.sec !== sec; });
   document.querySelectorAll('#secnav a').forEach((a) => a.classList.toggle('active', a.dataset.target === sec));
   if (push) history.replaceState(null, '', '#' + sec);
+  // Basic may have changed the period without querying the other reports.
+  // Refresh their header cards when returning rather than exposing stale UV.
+  if (leavingBasic) { await load(); return; }
   if (secLoadedAt.get(sec) === dataGen) return;      // already current
   secLoadedAt.set(sec, dataGen);
   try { await SECTION_LOADERS[sec](); } catch { secLoadedAt.delete(sec); }
 }
 
 async function load() {
-  dataGen += 1;
+  const generation = ++dataGen;
   secLoadedAt.clear();
-  // the header is the "overview" the page owes you immediately
-  const ov = await get('overview');
-  renderCards(ov, null);          // paint 11/12 cards the instant overview lands
-  renderShadowBanner(ov);
+  if (activeSec === 'basic') {
+    renderSecNav();
+    await showSection('basic', { push: false });
+    return;
+  }
+  // Start Basic independently: missing consented events or a failed browser
+  // report must not hide or replace the primary daily visitor estimate.
+  renderBrowserScope();
+  document.getElementById('cards').innerHTML = `<p class="loading">${te('loading…')}</p>`;
   renderSecNav();
   const section = showSection(activeSec, { push: false });
-  const al = await loadAlerts();  // alerts scans more — refine the Forged-search card when it arrives
-  renderCards(ov, al);
+  let ov;
+  try {
+    ov = await get('overview');
+    if (!ov || !Number.isFinite(ov.uv) || !Number.isFinite(ov.pv)) throw new Error('Invalid browser overview');
+  } catch {
+    if (generation === dataGen && activeSec !== 'basic') {
+      renderBrowserScope();
+      document.getElementById('cards').innerHTML = `<p role="alert">${te('Browser analytics could not be loaded. Basic daily estimates are independent.')}</p>`;
+    }
+    await section;
+    return;
+  }
+  if (generation !== dataGen || activeSec === 'basic') { await section; return; }
+  renderCards(ov, null);
+  renderShadowBanner(ov);
+  const al = await loadAlerts();
+  if (generation === dataGen && activeSec !== 'basic') renderCards(ov, al);
   await section;
 }
 
@@ -1428,8 +1661,8 @@ async function pollRealtime() {
     const d = await r.json();
     document.getElementById('realtime').innerHTML =
       `<span class="rt-site">${esc(siteName)}</span>` +
-      `<span class="live"><span class="pulse"></span>${fmt(d.online)} ${te('online now')}</span>` +
-      `<span class="muted">${fmt(d.pageviews)} ${te('views')} / ${d.window_minutes}m</span>` +
+      `<span class="live"><span class="pulse"></span>${fmt(d.online)} ${te(basicOverviewEnabled() ? 'consented browser IDs active' : 'browser IDs active')}</span>` +
+      `<span class="muted">${fmt(d.pageviews)} ${te('browser pageviews')} / ${d.window_minutes}m</span>` +
       sparkline(d.minutes || []);
   } catch { /* transient — keep the last value */ }
 }
@@ -1465,7 +1698,12 @@ async function loadSiteName() {
     const { sites } = await (await guard(await fetch('/api/sites'))).json();
     allSites = sites || [];
     const s = allSites.find((x) => x.site_id === site);
-    if (s) { if (s.name) siteName = s.name; siteDomainPrimary = siteDomain(s); siteShadowUntil = s.shadow_until || 0; }
+    if (s) {
+      if (s.name) siteName = s.name;
+      siteDomainPrimary = siteDomain(s);
+      siteShadowUntil = s.shadow_until || 0;
+      siteBasicOverview = Boolean(s.basic_overview);
+    }
   } catch { /* fall back to the id */ }
   document.getElementById('titleText').textContent = siteName;
   setTitle();
@@ -1498,6 +1736,12 @@ async function snippetFor(s) {
 // empty dashboard. Polls /realtime every 5s; the first pageview reloads.
 let onboardTimer = null;
 async function startOnboarding(s) {
+  if (basicOverviewEnabled()) {
+    const el = document.getElementById('onboard');
+    el.innerHTML = `<h2>${te('No consented browser events yet')}</h2><p class="muted">${te('Basic daily estimates remain available below. Browser analytics appears after an eligible visitor agrees to optional analysis; an empty browser report does not mean there were no visitors.')}</p>`;
+    el.hidden = false;
+    return;
+  }
   document.body.classList.add('onboarding');
   document.getElementById('onboard').hidden = false;
   const code = await snippetFor(s);
@@ -1989,7 +2233,7 @@ renderFunnelSteps();
 // ── section nav: one pill per visible section; the active pill follows the
 // scroll position. Hidden sections (no goals / no vitals yet) are skipped, so
 // the nav always reflects what the page actually shows.
-const SEC_LABEL = { overview: 'Overview', trend: 'Trend', sources: 'Sources', audience: 'Audience', vitals: 'Web Vitals', campaigns: 'Campaigns', goals: 'Goals', funnel: 'Funnel', quality: 'Traffic quality', adguard: 'Ad protection', suspicious: 'Suspicious', ai: 'AI report' };
+const SEC_LABEL = { overview: 'Overview', basic: 'Basic requests', trend: 'Trend', sources: 'Sources', audience: 'Audience', vitals: 'Web Vitals', campaigns: 'Campaigns', goals: 'Goals', funnel: 'Funnel', quality: 'Traffic quality', adguard: 'Ad protection', suspicious: 'Suspicious', ai: 'AI report' };
 // The nav is a TAB BAR now, not a scroll-spy: every entry is always listed
 // (a stable set is easier to navigate than one that grows as data loads), and
 // clicking one swaps the visible section and loads it if it has not been

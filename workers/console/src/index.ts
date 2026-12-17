@@ -19,7 +19,9 @@
  * reuse the api worker's query layer against the same D1.
  */
 
-import { parsePeriod, siteTimezone, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, traffic, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep } from '../../api/src/queries';
+import { parsePeriod, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, traffic, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep } from '../../api/src/queries';
+import { basicQueryOptions, basicStatistics } from '../../basic/statistics';
+import { parseCsvSet } from '../../../shared/basic';
 import { parseBotDirectory } from '../../../shared/botdir';
 import { createToken } from '../../../shared/tokens';
 import { verifySession, SESSION_COOKIE } from '../../api/src/auth';
@@ -36,6 +38,7 @@ import { runRetentionPurge, storageReport } from '../../cron/src/retention';
 import { CONFIG } from '../../../shared/config.gen';
 import { LlmError } from './llm';
 import { generateReport, type ReportLang } from './report';
+import { manageSite, siteDomains, siteName } from './sites';
 
 /** KV key the ingest worker reads the compiled directory from (§6.6). */
 const BOTDIR_KV_KEY = 'botdir:v1';
@@ -59,6 +62,9 @@ export interface Env {
   GITHUB_CLIENT_ID?: string;
   /** locale served at `/`; requests to /<DEFAULT_LANG> 301 there (default 'en') */
   DEFAULT_LANG?: string;
+  /** Optional Basic statistics configuration (comma-separated site IDs + timezone). */
+  BASIC_SITE_IDS?: string;
+  BASIC_TIMEZONE?: string;
 }
 
 const SESSION_TTL_MS = 7 * 86400e3;
@@ -320,7 +326,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       let siteId: string | null = null;
       if (body.site_id) {
         siteId = String(body.site_id);
-        const own = await env.DB.prepare('SELECT 1 AS ok FROM sites WHERE site_id = ? AND owner_id = ?')
+        const own = await env.DB.prepare("SELECT 1 AS ok FROM sites WHERE site_id = ? AND owner_id = ? AND status = 'active'")
           .bind(siteId, user).first<{ ok: number }>();
         if (!own) return json({ error: 'not your site' }, 403);
       }
@@ -597,7 +603,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const siteId = url.searchParams.get('site') ?? '';
     const vid = url.searchParams.get('vid') ?? '';
     if (!/^[A-Za-z0-9]{4,16}$/.test(siteId) || !vid) return json({ error: 'bad params' }, 400);
-    const owns = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
+    const owns = await env.DB.prepare("SELECT owner_id FROM sites WHERE site_id = ? AND status = 'active'").bind(siteId).first<{ owner_id: string }>();
     if (!owns || owns.owner_id !== user) throw new ApiError(403, 'not your site');
     return json(await probeEvent(env, siteId, vid, Date.now()));
   }
@@ -606,27 +612,42 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   // to fire one /overview per site, each a whole-period raw scan
   if (path === '/api/sites/summary' && request.method === 'GET') {
     const rows = await env.DB.prepare(
-      "SELECT site_id, timezone FROM sites WHERE owner_id = ? AND name != '__pvuv_selftest'",
+      "SELECT site_id, timezone FROM sites WHERE owner_id = ? AND status = 'active' AND name != '__pvuv_selftest'",
     ).bind(user).all<{ site_id: string; timezone: string | null }>();
     return json(await sitesSummary(env.DB, rows.results, new URL(request.url).searchParams.get('period')));
   }
 
   if (path === '/api/sites') {
     if (request.method === 'GET') {
+      const status = url.searchParams.get('status') || 'active';
+      if (!['active', 'deleted'].includes(status)) throw new ApiError(400, 'Invalid site status.');
       const rows = await env.DB.prepare(
-        "SELECT site_id, name, allowed_domains, adguard_mode, adclient, timezone, created_at, status, shadow_until, public_token, EXISTS(SELECT 1 FROM visitor_profiles vp WHERE vp.site_id = sites.site_id) AS has_data FROM sites WHERE owner_id = ? AND name != '__pvuv_selftest' ORDER BY created_at DESC",
-      ).bind(user).all();
-      return json({ sites: rows.results });
+        "SELECT site_id, name, allowed_domains, adguard_mode, adclient, timezone, created_at, status, shadow_until, public_token, EXISTS(SELECT 1 FROM visitor_profiles vp WHERE vp.site_id = sites.site_id) AS has_data FROM sites WHERE owner_id = ? AND status = ? AND name != '__pvuv_selftest' ORDER BY created_at DESC",
+      ).bind(user, status).all<Record<string, unknown>>();
+      const configuredBasic = parseCsvSet(env.BASIC_SITE_IDS);
+      const expectedTz = env.BASIC_TIMEZONE?.trim() || '';
+      const storedBasic = configuredBasic.size === 0 ? await storedBasicV2SiteIds(env.DB) : new Set<string>();
+      const sites = rows.results.map((r) => {
+        const id = String(r.site_id ?? '');
+        const tz = String(r.timezone ?? '');
+        const tzOk = !expectedTz || tz === expectedTz;
+        const basicOverview = tzOk && (configuredBasic.size > 0 ? configuredBasic.has(id) : storedBasic.has(id));
+        return { ...r, basic_overview: basicOverview };
+      });
+      return json({ sites });
     }
     if (request.method === 'POST') return createSite(request, env, user);
   }
+
+  const managedSite = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})(?:\/(restore))?$/);
+  if (managedSite) return manageSite(request, env, user, managedSite[1], managedSite[2]);
 
   // public-dashboard sharing: enable mints a fresh random token (also rotates
   // an existing one), disable clears it — old links die immediately either way.
   const shareMatch = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/share$/);
   if (shareMatch && request.method === 'POST') {
     const siteId = shareMatch[1];
-    const site = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
+    const site = await env.DB.prepare("SELECT owner_id FROM sites WHERE site_id = ? AND status = 'active'").bind(siteId).first<{ owner_id: string }>();
     if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
     let body: { enable?: boolean };
     try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
@@ -646,7 +667,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   const enforceMatch = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/enforce$/);
   if (enforceMatch && request.method === 'POST') {
     const siteId = enforceMatch[1];
-    const site = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
+    const site = await env.DB.prepare("SELECT owner_id FROM sites WHERE site_id = ? AND status = 'active'").bind(siteId).first<{ owner_id: string }>();
     if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
     await env.DB.prepare('UPDATE sites SET shadow_until = ? WHERE site_id = ?').bind(Date.now(), siteId).run();
     await env.SITE_CONFIG.delete(`site:${siteId}`); // force ingest to re-read the new shadow_until
@@ -659,7 +680,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   const agMatch = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/adguard$/);
   if (agMatch && request.method === 'POST') {
     const siteId = agMatch[1];
-    const site = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
+    const site = await env.DB.prepare("SELECT owner_id FROM sites WHERE site_id = ? AND status = 'active'").bind(siteId).first<{ owner_id: string }>();
     if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
     let body: { mode?: string; adclient?: string };
     try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
@@ -681,7 +702,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   const reportMatch = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/ai_report$/);
   if (reportMatch && request.method === 'POST') {
     const siteId = reportMatch[1];
-    const site = await env.DB.prepare('SELECT owner_id, name, timezone FROM sites WHERE site_id = ?')
+    const site = await env.DB.prepare("SELECT owner_id, name, timezone FROM sites WHERE site_id = ? AND status = 'active'")
       .bind(siteId).first<{ owner_id: string; name: string; timezone: string }>();
     if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
 
@@ -718,7 +739,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   const funnelsMatch = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/funnels(?:\/([A-Za-z0-9_-]{1,32}))?$/);
   if (funnelsMatch) {
     const [, siteId, funnelId] = funnelsMatch;
-    const site = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
+    const site = await env.DB.prepare("SELECT owner_id FROM sites WHERE site_id = ? AND status = 'active'").bind(siteId).first<{ owner_id: string }>();
     if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
 
     if (request.method === 'GET' && !funnelId) {
@@ -752,7 +773,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   const m = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/([a-z_]+)(?:\/([^/]+)\/([a-z_]+))?$/);
   if (m && request.method === 'GET') {
     const [, siteId, resource, subId, subResource] = m;
-    const site = await env.DB.prepare('SELECT owner_id, timezone FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string; timezone: string }>();
+    const site = await env.DB.prepare("SELECT owner_id, timezone FROM sites WHERE site_id = ? AND status = 'active'").bind(siteId).first<{ owner_id: string; timezone: string }>();
     if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
 
     // period resolved in the site's own timezone (rollups are keyed on it)
@@ -760,6 +781,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const q = url.searchParams;
     const filters = parseFilters(q.get('filters'));
     if (resource === 'realtime') return json(await realtime(env.DB, siteId, Date.now()));
+    if (resource === 'basic') return json(await basicStatistics(env.DB, siteId, period, basicQueryOptions(env)));
     if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters));
     if (resource === 'timeseries') return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters));
     if (resource === 'breakdown') {
@@ -888,18 +910,16 @@ function redirect(location: string, setCookie?: string): Response {
 const ADGUARD_MODES = new Set(['off', 'loose', 'balanced', 'strict']);
 
 async function createSite(request: Request, env: Env, owner: string): Promise<Response> {
-  let body: { name?: string; domains?: string[]; adguard_mode?: string; adclient?: string; timezone?: string; engaged_seconds?: number };
+  let body: { name?: unknown; domains?: unknown; adguard_mode?: string; adclient?: string; timezone?: string; engaged_seconds?: number };
   try {
     body = await request.json();
   } catch {
     return json({ error: 'bad json' }, 400);
   }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'invalid JSON' }, 400);
 
-  const name = (body.name ?? '').trim().slice(0, 100);
-  const domains = (body.domains ?? [])
-    .map((d) => String(d).trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, ''))
-    .filter((d) => /^[a-z0-9.-]+$/.test(d));
-  if (!name || domains.length === 0) return json({ error: 'name and at least one valid domain required' }, 400);
+  const name = siteName(body.name);
+  const domains = siteDomains(body.domains);
 
   const adguardMode = ADGUARD_MODES.has(body.adguard_mode ?? '') ? body.adguard_mode! : 'off';
   const adclient = body.adclient && /^ca-pub-\d{6,20}$/.test(body.adclient) ? body.adclient : null;
@@ -938,6 +958,18 @@ async function createSite(request: Request, env: Env, owner: string): Promise<Re
   }), { expirationTtl: 300 });
 
   return json({ site_id: siteId, name, domains, adguard_mode: adguardMode, adclient, timezone, shadow_until: shadowUntil });
+}
+
+/** Site IDs that already hold retained v2 Basic rows (safe if migration 0023 not yet applied). */
+async function storedBasicV2SiteIds(db: D1Database): Promise<Set<string>> {
+  try {
+    const rows = await db
+      .prepare('SELECT DISTINCT site_id FROM basic_daily_v2')
+      .all<{ site_id: string }>();
+    return new Set(rows.results.map((r) => r.site_id));
+  } catch {
+    return new Set();
+  }
 }
 
 /** The user's default timezone for new sites (users.timezone), fallback UTC. */
